@@ -37,8 +37,8 @@ columns = [
     "2B", "3B", "HR", "RBI", "BB", "SO"
 ]
 
-# Fetch all worksheet names from Google Sheets to build dynamic player dropdowns
-@st.cache_data(ttl=10)
+# Fetch all worksheet names from Google Sheets
+@st.cache_data(ttl=5)
 def get_all_worksheets():
     try:
         client = conn.client
@@ -49,32 +49,39 @@ def get_all_worksheets():
 
 all_tabs = get_all_worksheets()
 
-# Sidebar Season & Profile Selector
+# Sidebar Season & Player Navigation
 st.sidebar.header("📅 Season & Player Navigation")
 
 selected_season = st.sidebar.selectbox(
-    "Select Season", 
+    "1️⃣ Select Season", 
     options=st.session_state.seasons,
     index=0
 )
 
-# Filter tabs belonging to the selected season (e.g., "S15 - John Doe" starts with "S15 - ")
-season_prefix = f"{selected_season} - "
-season_tabs = [tab for tab in all_tabs if tab.startswith(season_prefix)]
-player_names_in_season = [tab.replace(season_prefix, "").strip() for tab in season_tabs]
+# Search all tabs that contain the selected season string (e.g. "S15")
+season_tabs = [tab for tab in all_tabs if selected_season in tab]
 
-# Add a default prompt option to the dropdown
-dropdown_options = ["-- Select Player --"] + player_names_in_season
+# Extract player names cleanly by removing the season tag and separators
+player_names_in_season = []
+tab_mapping = {}
+for tab in season_tabs:
+    # Clean up the name for the dropdown display (e.g., "S15 - John Doe" -> "John Doe")
+    player_display = tab.replace(selected_season, "").replace("-", "").replace("_", "").strip()
+    if player_display:
+        player_names_in_season.append(player_display)
+        tab_mapping[player_display] = tab
+
+dropdown_options = ["-- Select Player --"] + sorted(player_names_in_season)
 
 selected_player_name = st.sidebar.selectbox(
-    "Select Player:",
+    "2️⃣ Select Player:",
     options=dropdown_options,
     index=0
 )
 
-# Construct final worksheet tab name
+# Resolve the exact worksheet tab name based on selection
 if selected_player_name != "-- Select Player --":
-    player_tab = f"{selected_season} - {selected_player_name}"
+    player_tab = tab_mapping.get(selected_player_name, f"{selected_season} - {selected_player_name}")
 else:
     player_tab = ""
 
@@ -92,9 +99,9 @@ if player_tab:
             tab_found = True
             
             if not df_raw.empty:
-                st.sidebar.success(f"✅ Loaded tab **{player_tab}** ({len(df_raw)} games)")
+                st.sidebar.success(f"✅ Loaded **{player_tab}** ({len(df_raw)} games)")
             else:
-                st.sidebar.info(f"ℹ️ Found tab **{player_tab}**, but no games logged yet.")
+                st.sidebar.info(f"ℹ️ Found **{player_tab}**, but no games logged yet.")
                 
     except Exception:
         st.sidebar.error(f"❌ Tab **'{player_tab}'** not found in Google Sheets.")
