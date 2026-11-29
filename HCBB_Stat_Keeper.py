@@ -1,6 +1,8 @@
+import gspread
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from google.oauth2.service_account import Credentials
 from streamlit_gsheets import GSheetsConnection
 
 st.set_page_config(layout="wide")
@@ -14,8 +16,8 @@ if "admin" in query_params and query_params["admin"] == "true":
 st.markdown(
     """
     <h1>⚾ <a href="/?admin=true" target="_self" style="color: inherit; text-decoration: none;">Kolz</a> Custom HCBB Stats Tracker</h1>
-    """, 
-    unsafe_allow_html=True
+    """,
+    unsafe_allow_html=True,
 )
 st.subheader("Track Performance Trends, Streaks, and Time Splits")
 
@@ -25,9 +27,9 @@ if "admin_logged_in" not in st.session_state:
 if "show_admin_login" not in st.session_state:
     st.session_state["show_admin_login"] = False
 if "seasons" not in st.session_state:
-    st.session_state["seasons"] = ["S15", "S14"]  # Default seasons list
+    st.session_state["seasons"] = ["S15", "S14"]
 if "finalized_seasons" not in st.session_state:
-    st.session_state["finalized_seasons"] = []
+    st.session_state["finalized_seasons"] = ["S14"]  # S14 finalized by default
 
 # Connect to Google Sheets
 conn = st.connection("gsheets", type=GSheetsConnection)
@@ -37,14 +39,35 @@ columns = [
     "2B", "3B", "HR", "RBI", "BB", "SO"
 ]
 
+# Reliably get the gspread spreadsheet object using secrets
+def get_gspread_spreadsheet():
+    gs_secrets = dict(st.secrets["connections"]["gsheets"])
+    spreadsheet_url = gs_secrets.get("spreadsheet", "")
+
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    creds_dict = {
+        k: v for k, v in gs_secrets.items()
+        if k not in ["spreadsheet", "worksheet", "type"]
+    }
+    creds_dict["type"] = "service_account"
+    creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
+    gc = gspread.authorize(creds)
+
+    if spreadsheet_url.startswith("http"):
+        return gc.open_by_url(spreadsheet_url)
+    return gc.open_by_key(spreadsheet_url)
+
 # Fetch all worksheet names from Google Sheets
-@st.cache_data(ttl=5)
+@st.cache_data(ttl=15)
 def get_all_worksheets():
     try:
-        client = conn.client
-        spreadsheet = client.open_all()[0]
-        return [ws.title for ws in spreadsheet.worksheets()]
-    except Exception:
+        sh = get_gspread_spreadsheet()
+        return [ws.title for ws in sh.worksheets()]
+    except Exception as e:
+        st.sidebar.error(f"Could not fetch tab list: {e}")
         return []
 
 all_tabs = get_all_worksheets()
@@ -52,38 +75,52 @@ all_tabs = get_all_worksheets()
 # Sidebar Season & Player Navigation
 st.sidebar.header("📅 Season & Player Navigation")
 
+season_options = ["-- Select Season --"] + st.session_state.seasons
 selected_season = st.sidebar.selectbox(
-    "1️⃣ Select Season", 
-    options=st.session_state.seasons,
-    index=0
+    "1️⃣ Select Season",
+    options=season_options,
+    index=0,
 )
 
-# Search all tabs that contain the selected season string (e.g. "S15")
-season_tabs = [tab for tab in all_tabs if selected_season in tab]
+player_tab = ""
+selected_player_name = "-- Select Player --"
 
-# Extract player names cleanly by removing the season tag and separators
-player_names_in_season = []
-tab_mapping = {}
-for tab in season_tabs:
-    # Clean up the name for the dropdown display (e.g., "S15 - John Doe" -> "John Doe")
-    player_display = tab.replace(selected_season, "").replace("-", "").replace("_", "").strip()
-    if player_display:
-        player_names_in_season.append(player_display)
-        tab_mapping[player_display] = tab
+# Only search and display the Player dropdown AFTER a season is selected
+if selected_season != "-- Select Season --":
+    # Match tabs starting with or containing the selected season (case-insensitive)
+    season_lower = selected_season.lower()
+    tab_mapping = {}
 
-dropdown_options = ["-- Select Player --"] + sorted(player_names_in_season)
+    for tab in all_tabs:
+        tab_clean = tab.strip()
+        # Check formats like "S14 - Username", "S14-Username", or "S14 Username"
+        if tab_clean.lower().startswith(f"{season_lower} - "):
+            player_name = tab_clean.split(" - ", 1)[1].strip()
+            tab_mapping[player_name] = tab
+        elif tab_clean.lower().startswith(f"{season_lower}-"):
+            player_name = tab_clean.split("-", 1)[1].strip()
+            tab_mapping[player_name] = tab
+        elif season_lower in tab_clean.lower():
+            # Fallback if formatted slightly differently
+            idx = tab_clean.lower().find(season_lower)
+            remainder = tab_clean[:idx] + tab_clean[idx + len(selected_season):]
+            player_name = remainder.lstrip(" -_:").strip()
+            if player_name:
+                tab_mapping[player_name] = tab
 
-selected_player_name = st.sidebar.selectbox(
-    "2️⃣ Select Player:",
-    options=dropdown_options,
-    index=0
-)
+    player_names_in_season = sorted(tab_mapping.keys(), key=lambda s: s.lower())
+    dropdown_options = ["-- Select Player --"] + player_names_in_season
 
-# Resolve the exact worksheet tab name based on selection
-if selected_player_name != "-- Select Player --":
-    player_tab = tab_mapping.get(selected_player_name, f"{selected_season} - {selected_player_name}")
+    selected_player_name = st.sidebar.selectbox(
+        f"2️⃣ Select Player ({len(player_names_in_season)} found):",
+        options=dropdown_options,
+        index=0,
+    )
+
+    if selected_player_name != "-- Select Player --":
+        player_tab = tab_mapping[selected_player_name]
 else:
-    player_tab = ""
+    st.sidebar.info("👆 Pick a season first to load players from the sheet.")
 
 # Visual Feedback & Data Loading logic for Player Tab
 df_raw = pd.DataFrame(columns=columns)
@@ -92,21 +129,21 @@ tab_found = False
 if player_tab:
     try:
         df_raw = conn.read(worksheet=player_tab, ttl=0)
-        
+
         if df_raw is not None:
             df_raw.columns = df_raw.columns.str.strip()
             df_raw = df_raw.dropna(how="all")
             tab_found = True
-            
+
             if not df_raw.empty:
-                st.sidebar.success(f"✅ Loaded **{player_tab}** ({len(df_raw)} games)")
+                st.sidebar.success(f"✅ Loaded **{selected_player_name}** ({selected_season}) — {len(df_raw)} games")
             else:
                 st.sidebar.info(f"ℹ️ Found **{player_tab}**, but no games logged yet.")
-                
+
     except Exception:
-        st.sidebar.error(f"❌ Tab **'{player_tab}'** not found in Google Sheets.")
-else:
-    st.sidebar.info("👆 Select a season and player above to display stats.")
+        st.sidebar.error(f"❌ Tab **'{player_tab}'** could not be read from Google Sheets.")
+elif selected_season != "-- Select Season --":
+    st.sidebar.info("👆 Select a player from the dropdown above to display stats.")
 
 # Hidden Admin Entrance Section
 if st.session_state["show_admin_login"] or st.session_state["admin_logged_in"]:
@@ -115,12 +152,12 @@ if st.session_state["show_admin_login"] or st.session_state["admin_logged_in"]:
 
     if not st.session_state["admin_logged_in"]:
         admin_pass_input = st.sidebar.text_input(
-            "Enter Admin Password:", 
-            type="password", 
+            "Enter Admin Password:",
+            type="password",
             key="pass_input",
-            placeholder="Type password here..."
+            placeholder="Type password here...",
         )
-        
+
         if admin_pass_input:
             st.sidebar.caption(f"🔑 Password length: **{len(admin_pass_input)}** characters")
 
@@ -140,7 +177,7 @@ if st.session_state["show_admin_login"] or st.session_state["admin_logged_in"]:
     else:
         st.sidebar.success("🔓 Authenticated as Admin")
         st.sidebar.info("Full permissions granted.")
-        
+
         if st.sidebar.button("🔒 Lock & Hide Portal", type="secondary", use_container_width=True):
             st.session_state["admin_logged_in"] = False
             st.session_state["show_admin_login"] = False
@@ -157,40 +194,42 @@ if is_admin:
     new_season_name = st.sidebar.text_input("New Season (e.g., S16):").strip()
     if st.sidebar.button("Add New Season", use_container_width=True):
         if new_season_name and new_season_name not in st.session_state.seasons:
-            st.session_state.seasons.append(new_season_name)
+            st.session_state.seasons.insert(0, new_season_name)
             st.sidebar.success(f"Added season {new_season_name}!")
             st.rerun()
         elif new_season_name in st.session_state.seasons:
             st.sidebar.warning("Season already exists.")
 
-    st.sidebar.markdown("---")
-    st.sidebar.markdown("### ➕ Create Player Tab for Active Season")
-    new_player_input = st.sidebar.text_input("New Player Name:").strip()
-    if new_player_input:
-        target_new_tab = f"{selected_season} - {new_player_input}"
-        if st.sidebar.button(f"Create Tab: '{target_new_tab}'", use_container_width=True):
-            empty_df = pd.DataFrame(columns=columns)
-            try:
-                conn.create(worksheet=target_new_tab, data=empty_df)
-                st.sidebar.success(f"Worksheet tab '{target_new_tab}' created successfully!")
-            except Exception:
-                conn.update(worksheet=target_new_tab, data=empty_df)
-                st.sidebar.success(f"Worksheet tab '{target_new_tab}' reset/updated!")
-            
-            st.cache_data.clear()
-            st.rerun()
+    if selected_season != "-- Select Season --":
+        st.sidebar.markdown("---")
+        st.sidebar.markdown(f"### ➕ Create Player Tab ({selected_season})")
+        new_player_input = st.sidebar.text_input("New Player Name:").strip()
+        if new_player_input:
+            target_new_tab = f"{selected_season} - {new_player_input}"
+            if st.sidebar.button(f"Create Tab: '{target_new_tab}'", use_container_width=True):
+                empty_df = pd.DataFrame(columns=columns)
+                try:
+                    conn.create(worksheet=target_new_tab, data=empty_df)
+                    st.sidebar.success(f"Worksheet tab '{target_new_tab}' created!")
+                except Exception:
+                    conn.update(worksheet=target_new_tab, data=empty_df)
+                    st.sidebar.success(f"Worksheet tab '{target_new_tab}' reset/updated!")
+
+                st.cache_data.clear()
+                st.rerun()
 
     st.sidebar.markdown("### 🗑️ Delete Player Tab")
-    delete_tab_name = st.sidebar.text_input("Exact Tab Name to Delete:", key="del_tab_input", placeholder="e.g. S14 - John Doe")
+    delete_tab_name = st.sidebar.text_input(
+        "Exact Tab Name to Delete:", key="del_tab_input", placeholder="e.g. S14 - XxCHEESEnWlNExX"
+    )
     if st.sidebar.button("Delete Worksheet Tab", type="primary", use_container_width=True):
         clean_del_name = delete_tab_name.strip()
         if clean_del_name:
             try:
-                client = conn.client
-                spreadsheet = client.open_all()[0]
-                worksheet_to_del = spreadsheet.worksheet(clean_del_name)
-                spreadsheet.del_worksheet(worksheet_to_del)
-                
+                sh = get_gspread_spreadsheet()
+                worksheet_to_del = sh.worksheet(clean_del_name)
+                sh.del_worksheet(worksheet_to_del)
+
                 st.sidebar.success(f"Worksheet tab '{clean_del_name}' deleted permanently!")
                 st.cache_data.clear()
                 st.rerun()
@@ -284,11 +323,33 @@ if is_admin and player_tab and not is_season_finalized:
         st.sidebar.success(f"Saved to '{player_tab}' tab!")
         st.rerun()
 
-elif is_admin and is_season_finalized:
+    # ADMIN ONLY: Delete Game Section
+    if not df_user.empty:
+        st.sidebar.markdown("---")
+        st.sidebar.header("🗑️ Delete a Past Game")
+
+        game_options = []
+        for idx, row in df_user.iterrows():
+            day_str = pd.to_datetime(row["Game Date"]).strftime("%A")
+            g_time_str = f" @ {row['Game Time']}" if "Game Time" in row and pd.notna(row["Game Time"]) else ""
+            game_options.append(f"Game {idx+1}: {row['Game Date']} ({day_str}){g_time_str} vs {row['Opponent']}")
+
+        selected_game = st.sidebar.selectbox("Select game to remove:", game_options)
+        game_number_str = selected_game.split(":")[0].replace("Game ", "").strip()
+        row_idx_to_delete = int(game_number_str) - 1
+
+        if st.sidebar.button("❌ Confirm Delete Game", type="primary", use_container_width=True):
+            df_raw = df_raw.drop(df_raw.index[row_idx_to_delete]).reset_index(drop=True)
+            conn.update(worksheet=player_tab, data=df_raw)
+            st.cache_data.clear()
+            st.sidebar.success("Game entry removed!")
+            st.rerun()
+
+elif is_admin and selected_season != "-- Select Season --" and is_season_finalized:
     st.sidebar.warning(f"🔒 Season {selected_season} is finalized and locked from edits.")
 
 # Admin option to toggle season finalization
-if is_admin:
+if is_admin and selected_season != "-- Select Season --":
     st.sidebar.markdown("---")
     st.sidebar.markdown(f"### 🛡️ Finalize {selected_season}")
     if selected_season not in st.session_state.finalized_seasons:
@@ -359,7 +420,7 @@ def calculate_all_splits(df):
 
 # Main Dashboard View
 if player_tab:
-    st.subheader(f"📊 Dashboard for: **{player_tab}**")
+    st.subheader(f"📊 Dashboard for: **{selected_player_name}** ({selected_season})")
 
     if not df_user.empty:
         active_streak = get_active_hit_streak(df_user)
@@ -426,26 +487,26 @@ if player_tab:
             st.markdown("**Season Batting Average Progression**")
             max_ba = max(df_chrono["Batting Average"].max() + 0.05, 0.500)
             max_game = max(df_chrono["Game Number"].max() + 0.5, 5)
-            
+
             fig_ba = px.line(
                 df_chrono,
                 x="Game Number",
                 y="Batting Average",
                 markers=True,
                 range_y=[0.0, max_ba],
-                range_x=[1, max_game]
+                range_x=[1, max_game],
             )
             fig_ba.update_layout(
-                margin=dict(t=10, b=10, l=10, r=10), 
+                margin=dict(t=10, b=10, l=10, r=10),
                 height=260,
-                yaxis_tickformat='.3f',
-                dragmode='pan'
+                yaxis_tickformat=".3f",
+                dragmode="pan",
             )
             fig_ba.update_xaxes(dtick=1)
             st.plotly_chart(
-                fig_ba, 
+                fig_ba,
                 use_container_width=True,
-                config={'scrollZoom': True, 'displayModeBar': True}
+                config={"scrollZoom": True, "displayModeBar": True},
             )
 
         with chart_col2:
@@ -490,20 +551,48 @@ if player_tab:
 
         # CONDITIONAL SECTION: Milestone Benchmarks vs. AI Season Overview
         st.markdown("---")
-        if selected_season in st.session_state.finalized_seasons:
+        if is_season_finalized:
             st.subheader(f"🤖 AI-Generated Season Overview ({selected_season})")
-            
+
             total_g = len(df_user)
-            season_avg = splits_data.loc['Season Totals', 'AVG']
-            season_ops = splits_data.loc['Season Totals', 'OPS']
-            total_hr = int(splits_data.loc['Season Totals', 'HR'])
-            
-            summary_tone = "an elite offensive powerhouse" if season_ops >= 0.900 else ("a solid contributor" if season_ops >= 0.750 else "developing through growing pains")
-            
+            season_avg = splits_data.loc["Season Totals", "AVG"]
+            season_obp = splits_data.loc["Season Totals", "OBP"]
+            season_slg = splits_data.loc["Season Totals", "SLG"]
+            season_ops = splits_data.loc["Season Totals", "OPS"]
+            total_hr = int(splits_data.loc["Season Totals", "HR"])
+            total_rbi = int(splits_data.loc["Season Totals", "RBI"])
+            total_h = int(splits_data.loc["Season Totals", "Hits"])
+            total_bb = int(splits_data.loc["Season Totals", "BB"])
+            total_so = int(splits_data.loc["Season Totals", "SO"])
+
+            # Determine best opponent
+            best_opp = opp_group["OPS"].idxmax() if not opp_group.empty else "N/A"
+            best_opp_ops = opp_group["OPS"].max() if not opp_group.empty else 0.0
+
+            # Determine better time split
+            ops_6pm = time_splits_data.loc["6:00 PM Games (Fri-Sun)", "OPS"]
+            ops_8pm = time_splits_data.loc["8:00 PM Games (Mon/Thu)", "OPS"]
+            if ops_6pm > ops_8pm and time_splits_data.loc["6:00 PM Games (Fri-Sun)", "Games"] > 0:
+                time_note = f"thrived in early evening **6:00 PM** weekend matchups ({ops_6pm:.3f} OPS)"
+            elif ops_8pm > ops_6pm and time_splits_data.loc["8:00 PM Games (Mon/Thu)", "Games"] > 0:
+                time_note = f"excelled under the lights in **8:00 PM** weeknight games ({ops_8pm:.3f} OPS)"
+            else:
+                time_note = "maintained steady production across all game start times"
+
+            if season_ops >= 0.950:
+                tier = "an MVP-caliber offensive powerhouse"
+            elif season_ops >= 0.800:
+                tier = "a reliable middle-of-the-order threat"
+            elif season_ops >= 0.650:
+                tier = "a steady lineup contributor"
+            else:
+                tier = "a developing bat building experience"
+
             ai_summary_text = f"""
-            **Season Analysis Recap:** Over the course of **{total_g} games** in {selected_season}, this player established themselves as **{summary_tone}**. 
-            Finishing the campaign with a batting average of **{season_avg:.3f}** and an OPS of **{season_ops:.3f}**, their performance was anchored by **{total_hr} home runs**. 
-            Key strengths included consistent contact through crunch-time innings, though splitting improvements could target plate discipline optimization against late-game pitching configurations.
+            **{selected_season} Final Scouting Report — {selected_player_name}:**
+            * **Overall Impact:** Across **{total_g} games**, {selected_player_name} performed as **{tier}**, slashing **{season_avg:.3f} / {season_obp:.3f} / {season_slg:.3f}** (**{season_ops:.3f} OPS**) with **{total_h} hits**, **{total_hr} home runs**, and **{total_rbi} RBIs**.
+            * **Plate Discipline & Power:** Recorded **{total_bb} walks** against **{total_so} strikeouts**, generating consistent extra-base pressure when ahead in the count.
+            * **Situational Splits:** {selected_player_name} {time_note} and did the most damage against **{best_opp}** (**{best_opp_ops:.3f} OPS**).
             """
             st.info(ai_summary_text)
         else:
@@ -535,7 +624,7 @@ if player_tab:
         st.subheader(f"📜 All Logged Historical Games for {player_tab}")
         df_display = df_user.sort_values(by="Game Date", ascending=False).copy()
         df_display["Day of Week"] = pd.to_datetime(df_display["Game Date"]).dt.strftime("%A")
-        
+
         ordered_cols = [
             "Game Date", "Day of Week", "Game Time", "Opponent",
             "AB", "R", "H", "2B", "3B", "HR", "RBI", "BB", "SO"
@@ -546,4 +635,4 @@ if player_tab:
     else:
         st.info(f"No data logged yet in the '{player_tab}' tab.")
 else:
-    st.info("👈 Select a season and a player from the dropdown in the sidebar to load stats.")
+    st.info("👈 Select a season and a player from the dropdowns in the sidebar to load stats.")
