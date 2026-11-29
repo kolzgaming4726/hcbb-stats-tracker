@@ -24,6 +24,8 @@ if "admin_logged_in" not in st.session_state:
     st.session_state["admin_logged_in"] = False
 if "show_admin_login" not in st.session_state:
     st.session_state["show_admin_login"] = False
+if "seasons" not in st.session_state:
+    st.session_state["seasons"] = ["S15", "S14"]  # Default seasons list
 
 # Connect to Google Sheets
 conn = st.connection("gsheets", type=GSheetsConnection)
@@ -33,21 +35,30 @@ columns = [
     "2B", "3B", "HR", "RBI", "BB", "SO"
 ]
 
-# Sidebar Profile Selector - Defaults to Empty Field
-st.sidebar.header("👤 Select Player Profile")
+# Sidebar Season & Profile Selector
+st.sidebar.header("📅 Season & Player Navigation")
 
-player_tab = st.sidebar.text_input(
-    "Player Tab Name in Google Sheet:", 
+selected_season = st.sidebar.selectbox(
+    "Select Season", 
+    options=st.session_state.seasons,
+    index=0
+)
+
+player_name_input = st.sidebar.text_input(
+    "Player Name:", 
     value="",
-    placeholder="Type worksheet tab name...",
-    help="Type the exact worksheet tab name from your Google Sheet."
-).strip()
+    placeholder="Type player name...",
+    help="Type the player name (e.g. John Doe)."
+.strip())
+
+# Combine season and player name to match Google Sheet tab convention: "S15 - John Doe"
+player_tab = f"{selected_season} - {player_name_input.strip()}" if player_name_input.strip() else ""
 
 # Visual Feedback & Data Loading logic for Player Tab
 df_raw = pd.DataFrame(columns=columns)
 tab_found = False
 
-if player_tab:
+if player_name_input.strip():
     try:
         df_raw = conn.read(worksheet=player_tab, ttl=0)
         
@@ -57,15 +68,15 @@ if player_tab:
             tab_found = True
             
             if not df_raw.empty:
-                st.sidebar.success(f"✅ Loaded profile for **{player_tab}** ({len(df_raw)} games recorded)")
+                st.sidebar.success(f"✅ Loaded tab **{player_tab}** ({len(df_raw)} games)")
             else:
-                st.sidebar.info(f"ℹ️ Found tab **{player_tab}**, but no games have been logged yet.")
+                st.sidebar.info(f"ℹ️ Found tab **{player_tab}**, but no games logged yet.")
                 
     except Exception:
         st.sidebar.error(f"❌ Tab **'{player_tab}'** not found in Google Sheets.")
         st.sidebar.caption("💡 Check for typos or create the tab below in Admin mode.")
 else:
-    st.sidebar.info("👆 Enter a Player Tab Name above to display stats.")
+    st.sidebar.info("👆 Enter a Player Name above to display stats.")
 
 # Hidden Admin Entrance Section
 if st.session_state["show_admin_login"] or st.session_state["admin_logged_in"]:
@@ -109,27 +120,38 @@ if st.session_state["show_admin_login"] or st.session_state["admin_logged_in"]:
 
 is_admin = st.session_state["admin_logged_in"]
 
-# ADMIN ONLY: Create & Delete Player Tab Section
+# ADMIN ONLY: Season Management & Tab Creation/Deletion
 if is_admin:
     st.sidebar.markdown("---")
-    st.sidebar.markdown("### ➕ Create Player Tab")
-    new_username = st.sidebar.text_input("New Player Name:")
-    if st.sidebar.button("Create Worksheet Tab", use_container_width=True):
-        clean_username = new_username.strip()
-        if clean_username:
+    st.sidebar.markdown("### ⚙️ Manage Seasons")
+    new_season_name = st.sidebar.text_input("New Season (e.g., S16):").strip()
+    if st.sidebar.button("Add New Season", use_container_width=True):
+        if new_season_name and new_season_name not in st.session_state.seasons:
+            st.session_state.seasons.append(new_season_name)
+            st.sidebar.success(f"Added season {new_season_name}!")
+            st.rerun()
+        elif new_season_name in st.session_state.seasons:
+            st.sidebar.warning("Season already exists.")
+
+    st.sidebar.markdown("---")
+    st.sidebar.markdown("### ➕ Create Player Tab for Active Season")
+    if player_name_input.strip():
+        if st.sidebar.button(f"Create Tab: '{player_tab}'", use_container_width=True):
             empty_df = pd.DataFrame(columns=columns)
             try:
-                conn.create(worksheet=clean_username, data=empty_df)
-                st.sidebar.success(f"Worksheet tab '{clean_username}' created successfully!")
+                conn.create(worksheet=player_tab, data=empty_df)
+                st.sidebar.success(f"Worksheet tab '{player_tab}' created successfully!")
             except Exception:
-                conn.update(worksheet=clean_username, data=empty_df)
-                st.sidebar.success(f"Worksheet tab '{clean_username}' reset/updated!")
+                conn.update(worksheet=player_tab, data=empty_df)
+                st.sidebar.success(f"Worksheet tab '{player_tab}' reset/updated!")
             
             st.cache_data.clear()
             st.rerun()
+    else:
+        st.sidebar.info("Type a Player Name above to enable tab creation.")
 
     st.sidebar.markdown("### 🗑️ Delete Player Tab")
-    delete_tab_name = st.sidebar.text_input("Player Tab Name to Delete:", key="del_tab_input")
+    delete_tab_name = st.sidebar.text_input("Exact Tab Name to Delete:", key="del_tab_input", placeholder="e.g. S14 - John Doe")
     if st.sidebar.button("Delete Worksheet Tab", type="primary", use_container_width=True):
         clean_del_name = delete_tab_name.strip()
         if clean_del_name:
@@ -143,7 +165,7 @@ if is_admin:
                 st.cache_data.clear()
                 st.rerun()
             except Exception:
-                st.sidebar.error(f"Failed to delete tab '{clean_del_name}'. Ensure tab exists and name is exact.")
+                st.sidebar.error(f"Failed to delete tab '{clean_del_name}'. Ensure tab exists.")
 
 # Ensure required columns exist
 for col in columns:
@@ -186,7 +208,7 @@ def get_active_hit_streak(df):
     return streak
 
 # ADMIN ONLY: Log Game Form
-if is_admin and player_tab:
+if is_admin and player_name_input.strip():
     st.sidebar.markdown("---")
     st.sidebar.header(f"📝 Log Game for {player_tab}")
     with st.sidebar.form(key="game_entry_form", clear_on_submit=True):
@@ -309,8 +331,8 @@ def calculate_all_splits(df):
     return pd.DataFrame(rolling_rows).T, pd.DataFrame(time_rows).T
 
 # Main Dashboard View
-if player_tab:
-    st.subheader(f"📊 Dashboard for Active Player Tab: **{player_tab}**")
+if player_name_input.strip():
+    st.subheader(f"📊 Dashboard for: **{player_tab}**")
 
     if not df_user.empty:
         active_streak = get_active_hit_streak(df_user)
@@ -479,4 +501,4 @@ if player_tab:
     else:
         st.info(f"No data logged yet in the '{player_tab}' tab.")
 else:
-    st.info("👈 Enter a player tab name in the sidebar to load stats.")
+    st.info("👈 Select a season and enter a player name in the sidebar to load stats.")
