@@ -87,7 +87,6 @@ selected_player_name = "-- Select Player --"
 
 # Only search and display the Player dropdown AFTER a season is selected
 if selected_season != "-- Select Season --":
-    # Match tabs starting with or containing the selected season (case-insensitive)
     season_lower = selected_season.lower()
     tab_mapping = {}
 
@@ -101,7 +100,6 @@ if selected_season != "-- Select Season --":
             player_name = tab_clean.split("-", 1)[1].strip()
             tab_mapping[player_name] = tab
         elif season_lower in tab_clean.lower():
-            # Fallback if formatted slightly differently
             idx = tab_clean.lower().find(season_lower)
             remainder = tab_clean[:idx] + tab_clean[idx + len(selected_season):]
             player_name = remainder.lstrip(" -_:").strip()
@@ -560,10 +558,13 @@ if player_tab:
             season_slg = splits_data.loc["Season Totals", "SLG"]
             season_ops = splits_data.loc["Season Totals", "OPS"]
             total_hr = int(splits_data.loc["Season Totals", "HR"])
+            total_2b = int(df_user["2B"].sum())
+            total_3b = int(df_user["3B"].sum())
             total_rbi = int(splits_data.loc["Season Totals", "RBI"])
             total_h = int(splits_data.loc["Season Totals", "Hits"])
             total_bb = int(splits_data.loc["Season Totals", "BB"])
             total_so = int(splits_data.loc["Season Totals", "SO"])
+            hr_per_game = total_hr / total_g if total_g > 0 else 0.0
 
             # Determine best opponent
             best_opp = opp_group["OPS"].idxmax() if not opp_group.empty else "N/A"
@@ -573,26 +574,40 @@ if player_tab:
             ops_6pm = time_splits_data.loc["6:00 PM Games (Fri-Sun)", "OPS"]
             ops_8pm = time_splits_data.loc["8:00 PM Games (Mon/Thu)", "OPS"]
             if ops_6pm > ops_8pm and time_splits_data.loc["6:00 PM Games (Fri-Sun)", "Games"] > 0:
-                time_note = f"thrived in early evening **6:00 PM** weekend matchups ({ops_6pm:.3f} OPS)"
+                time_note = f"did their best damage in **6:00 PM** weekend games ({ops_6pm:.3f} OPS)"
             elif ops_8pm > ops_6pm and time_splits_data.loc["8:00 PM Games (Mon/Thu)", "Games"] > 0:
-                time_note = f"excelled under the lights in **8:00 PM** weeknight games ({ops_8pm:.3f} OPS)"
+                time_note = f"locked in during **8:00 PM** weeknight games ({ops_8pm:.3f} OPS)"
             else:
-                time_note = "maintained steady production across all game start times"
+                time_note = "kept steady production across both 6:00 PM and 8:00 PM start times"
 
-            if season_ops >= 0.950:
-                tier = "an MVP-caliber offensive powerhouse"
-            elif season_ops >= 0.800:
-                tier = "a reliable middle-of-the-order threat"
-            elif season_ops >= 0.650:
-                tier = "a steady lineup contributor"
+            # HCBB-calibrated performance tiers
+            if season_avg >= 0.580 and (hr_per_game >= 0.75 or season_ops >= 1.650):
+                tier = "a true HCBB MVP-caliber slugger, completely dominating pitching"
+            elif season_avg >= 0.450 or season_ops >= 1.300:
+                tier = "a great, high-impact All-Star bat and reliable top-of-the-order threat"
+            elif season_avg >= 0.330 or season_ops >= 0.950:
+                tier = "a solid everyday lineup contributor who held their own at the plate"
             else:
-                tier = "a developing bat building experience"
+                tier = "a bat still adjusting to HCBB pitching speeds and PCI placement"
+
+            # Power & plate discipline scouting note tailored to HCBB
+            if hr_per_game >= 0.8:
+                power_note = f"Mashed **{total_hr} HRs** ({hr_per_game:.2f} per game) alongside **{total_2b} 2Bs** and **{total_3b} 3Bs**, punishing anything left over the plate"
+            elif total_hr >= 3 or (total_2b + total_3b) >= 5:
+                power_note = f"Showed solid gap-to-gap and home run pop (**{total_hr} HRs**, **{total_2b} 2Bs**, **{total_3b} 3Bs**) to drive in **{total_rbi} RBIs**"
+            else:
+                power_note = f"Relied mostly on base knocks (**{total_h} hits**, **{total_hr} HRs**) rather than consistent over-the-fence power"
+
+            if total_so > total_h * 0.6:
+                discipline_note = f"struck out **{total_so} times** (vs. **{total_bb} BBs**), showing room to lay off tough pitches outside the zone"
+            else:
+                discipline_note = f"kept strikeouts low (**{total_so} SOs**, **{total_bb} BBs**) with strong PCI control and pitch recognition"
 
             ai_summary_text = f"""
-            **{selected_season} Final Scouting Report — {selected_player_name}:**
-            * **Overall Impact:** Across **{total_g} games**, {selected_player_name} performed as **{tier}**, slashing **{season_avg:.3f} / {season_obp:.3f} / {season_slg:.3f}** (**{season_ops:.3f} OPS**) with **{total_h} hits**, **{total_hr} home runs**, and **{total_rbi} RBIs**.
-            * **Plate Discipline & Power:** Recorded **{total_bb} walks** against **{total_so} strikeouts**, generating consistent extra-base pressure when ahead in the count.
-            * **Situational Splits:** {selected_player_name} {time_note} and did the most damage against **{best_opp}** (**{best_opp_ops:.3f} OPS**).
+            **{selected_season} Final HCBB Scouting Report — {selected_player_name}:**
+            * **Overall Tier:** Across **{total_g} games**, {selected_player_name} proved to be **{tier}**, posting a **{season_avg:.3f} AVG / {season_obp:.3f} OBP / {season_slg:.3f} SLG** (**{season_ops:.3f} OPS**) with **{total_h} hits** and **{total_rbi} RBIs**.
+            * **Power & Plate Approach:** {power_note}, and {discipline_note}.
+            * **Matchup & Time Splits:** {selected_player_name} {time_note} and teed off hardest against **{best_opp}** (**{best_opp_ops:.3f} OPS**).
             """
             st.info(ai_summary_text)
         else:
