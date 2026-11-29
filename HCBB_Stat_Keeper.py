@@ -26,6 +26,8 @@ if "show_admin_login" not in st.session_state:
     st.session_state["show_admin_login"] = False
 if "seasons" not in st.session_state:
     st.session_state["seasons"] = ["S15", "S14"]  # Default seasons list
+if "finalized_seasons" not in st.session_state:
+    st.session_state["finalized_seasons"] = []
 
 # Connect to Google Sheets
 conn = st.connection("gsheets", type=GSheetsConnection)
@@ -228,13 +230,9 @@ def get_active_hit_streak(df):
             break
     return streak
 
-# ADMIN ONLY: Log Game Form (Disabled if season is finalized)
-# Check if a configuration/finalization status can be checked (e.g. via a special metadata tab or a session state flag)
-if "finalized_seasons" not in st.session_state:
-    st.session_state.finalized_seasons = [] # Can add season names here to lock them
-
 is_season_finalized = selected_season in st.session_state.finalized_seasons
 
+# ADMIN ONLY: Log Game Form
 if is_admin and player_tab and not is_season_finalized:
     st.sidebar.markdown("---")
     st.sidebar.header(f"📝 Log Game for {player_tab}")
@@ -488,13 +486,11 @@ if player_tab:
         if selected_season in st.session_state.finalized_seasons:
             st.subheader(f"🤖 AI-Generated Season Overview ({selected_season})")
             
-            # Generate automated analytical summary based on data metrics
             total_g = len(df_user)
             season_avg = splits_data.loc['Season Totals', 'AVG']
             season_ops = splits_data.loc['Season Totals', 'OPS']
             total_hr = int(splits_data.loc['Season Totals', 'HR'])
             
-            # Simple rule-based intelligent breakdown generation
             summary_tone = "an elite offensive powerhouse" if season_ops >= 0.900 else ("a solid contributor" if season_ops >= 0.750 else "developing through growing pains")
             
             ai_summary_text = f"""
@@ -513,8 +509,7 @@ if player_tab:
             if current_hits < 20:
                 hit_goal = 20
             else:
-            get_goal = ((current_hits // 10) + 1) * 10
-            hit_goal = ((current_hits // 10) + 1) * 10
+                hit_goal = ((current_hits // 10) + 1) * 10
 
             hr_goal = current_hrs + 1
 
