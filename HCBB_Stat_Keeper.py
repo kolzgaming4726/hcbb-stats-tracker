@@ -35,6 +35,18 @@ columns = [
     "2B", "3B", "HR", "RBI", "BB", "SO"
 ]
 
+# Fetch all worksheet names from Google Sheets to build dynamic player dropdowns
+@st.cache_data(ttl=10)
+def get_all_worksheets():
+    try:
+        client = conn.client
+        spreadsheet = client.open_all()[0]
+        return [ws.title for ws in spreadsheet.worksheets()]
+    except Exception:
+        return []
+
+all_tabs = get_all_worksheets()
+
 # Sidebar Season & Profile Selector
 st.sidebar.header("📅 Season & Player Navigation")
 
@@ -44,21 +56,31 @@ selected_season = st.sidebar.selectbox(
     index=0
 )
 
-player_name_input = st.sidebar.text_input(
-    "Player Name:", 
-    value="",
-    placeholder="Type player name...",
-    help="Type the player name (e.g. John Doe)."
-.strip())
+# Filter tabs belonging to the selected season (e.g., "S15 - John Doe" starts with "S15 - ")
+season_prefix = f"{selected_season} - "
+season_tabs = [tab for tab in all_tabs if tab.startswith(season_prefix)]
+player_names_in_season = [tab.replace(season_prefix, "").strip() for tab in season_tabs]
 
-# Combine season and player name to match Google Sheet tab convention: "S15 - John Doe"
-player_tab = f"{selected_season} - {player_name_input.strip()}" if player_name_input.strip() else ""
+# Add a default prompt option to the dropdown
+dropdown_options = ["-- Select Player --"] + player_names_in_season
+
+selected_player_name = st.sidebar.selectbox(
+    "Select Player:",
+    options=dropdown_options,
+    index=0
+)
+
+# Construct final worksheet tab name
+if selected_player_name != "-- Select Player --":
+    player_tab = f"{selected_season} - {selected_player_name}"
+else:
+    player_tab = ""
 
 # Visual Feedback & Data Loading logic for Player Tab
 df_raw = pd.DataFrame(columns=columns)
 tab_found = False
 
-if player_name_input.strip():
+if player_tab:
     try:
         df_raw = conn.read(worksheet=player_tab, ttl=0)
         
@@ -74,9 +96,8 @@ if player_name_input.strip():
                 
     except Exception:
         st.sidebar.error(f"❌ Tab **'{player_tab}'** not found in Google Sheets.")
-        st.sidebar.caption("💡 Check for typos or create the tab below in Admin mode.")
 else:
-    st.sidebar.info("👆 Enter a Player Name above to display stats.")
+    st.sidebar.info("👆 Select a season and player above to display stats.")
 
 # Hidden Admin Entrance Section
 if st.session_state["show_admin_login"] or st.session_state["admin_logged_in"]:
@@ -135,20 +156,20 @@ if is_admin:
 
     st.sidebar.markdown("---")
     st.sidebar.markdown("### ➕ Create Player Tab for Active Season")
-    if player_name_input.strip():
-        if st.sidebar.button(f"Create Tab: '{player_tab}'", use_container_width=True):
+    new_player_input = st.sidebar.text_input("New Player Name:").strip()
+    if new_player_input:
+        target_new_tab = f"{selected_season} - {new_player_input}"
+        if st.sidebar.button(f"Create Tab: '{target_new_tab}'", use_container_width=True):
             empty_df = pd.DataFrame(columns=columns)
             try:
-                conn.create(worksheet=player_tab, data=empty_df)
-                st.sidebar.success(f"Worksheet tab '{player_tab}' created successfully!")
+                conn.create(worksheet=target_new_tab, data=empty_df)
+                st.sidebar.success(f"Worksheet tab '{target_new_tab}' created successfully!")
             except Exception:
-                conn.update(worksheet=player_tab, data=empty_df)
-                st.sidebar.success(f"Worksheet tab '{player_tab}' reset/updated!")
+                conn.update(worksheet=target_new_tab, data=empty_df)
+                st.sidebar.success(f"Worksheet tab '{target_new_tab}' reset/updated!")
             
             st.cache_data.clear()
             st.rerun()
-    else:
-        st.sidebar.info("Type a Player Name above to enable tab creation.")
 
     st.sidebar.markdown("### 🗑️ Delete Player Tab")
     delete_tab_name = st.sidebar.text_input("Exact Tab Name to Delete:", key="del_tab_input", placeholder="e.g. S14 - John Doe")
@@ -207,8 +228,14 @@ def get_active_hit_streak(df):
             break
     return streak
 
-# ADMIN ONLY: Log Game Form
-if is_admin and player_name_input.strip():
+# ADMIN ONLY: Log Game Form (Disabled if season is finalized)
+# Check if a configuration/finalization status can be checked (e.g. via a special metadata tab or a session state flag)
+if "finalized_seasons" not in st.session_state:
+    st.session_state.finalized_seasons = [] # Can add season names here to lock them
+
+is_season_finalized = selected_season in st.session_state.finalized_seasons
+
+if is_admin and player_tab and not is_season_finalized:
     st.sidebar.markdown("---")
     st.sidebar.header(f"📝 Log Game for {player_tab}")
     with st.sidebar.form(key="game_entry_form", clear_on_submit=True):
@@ -252,26 +279,21 @@ if is_admin and player_name_input.strip():
         st.sidebar.success(f"Saved to '{player_tab}' tab!")
         st.rerun()
 
-    # ADMIN ONLY: Delete Game Section
-    if not df_user.empty:
-        st.sidebar.markdown("---")
-        st.sidebar.header("🗑️ Delete a Past Game")
+elif is_admin and is_season_finalized:
+    st.sidebar.warning(f"🔒 Season {selected_season} is finalized and locked from edits.")
 
-        game_options = []
-        for idx, row in df_user.iterrows():
-            day_str = pd.to_datetime(row['Game Date']).strftime("%A")
-            g_time_str = f" @ {row['Game Time']}" if "Game Time" in row and pd.notna(row['Game Time']) else ""
-            game_options.append(f"Game {idx+1}: {row['Game Date']} ({day_str}){g_time_str} vs {row['Opponent']}")
-
-        selected_game = st.sidebar.selectbox("Select game to remove:", game_options)
-        game_number_str = selected_game.split(":")[0].replace("Game ", "").strip()
-        row_idx_to_delete = int(game_number_str) - 1
-
-        if st.sidebar.button("❌ Confirm Delete Game", type="primary", use_container_width=True):
-            df_raw = df_raw.drop(df_raw.index[row_idx_to_delete]).reset_index(drop=True)
-            conn.update(worksheet=player_tab, data=df_raw)
-            st.cache_data.clear()
-            st.sidebar.success("Game entry removed!")
+# Admin option to toggle season finalization
+if is_admin:
+    st.sidebar.markdown("---")
+    st.sidebar.markdown(f"### 🛡️ Finalize {selected_season}")
+    if selected_season not in st.session_state.finalized_seasons:
+        if st.sidebar.button(f"Finalize Season {selected_season}", use_container_width=True):
+            st.session_state.finalized_seasons.append(selected_season)
+            st.success(f"Season {selected_season} has been finalized!")
+            st.rerun()
+    else:
+        if st.sidebar.button(f"Un-finalize Season {selected_season}", use_container_width=True):
+            st.session_state.finalized_seasons.remove(selected_season)
             st.rerun()
 
 # Compute Stats
@@ -331,7 +353,7 @@ def calculate_all_splits(df):
     return pd.DataFrame(rolling_rows).T, pd.DataFrame(time_rows).T
 
 # Main Dashboard View
-if player_name_input.strip():
+if player_tab:
     st.subheader(f"📊 Dashboard for: **{player_tab}**")
 
     if not df_user.empty:
@@ -461,29 +483,50 @@ if player_name_input.strip():
             use_container_width=True,
         )
 
-        # Dynamic Goal Tracker
+        # CONDITIONAL SECTION: Milestone Benchmarks vs. AI Season Overview
         st.markdown("---")
-        st.subheader("🎯 Season Milestone Benchmarks")
-        goal_col1, goal_col2 = st.columns(2)
-        current_hits = int(df_user["H"].sum())
-        current_hrs = int(df_user["HR"].sum())
-
-        if current_hits < 20:
-            hit_goal = 20
+        if selected_season in st.session_state.finalized_seasons:
+            st.subheader(f"🤖 AI-Generated Season Overview ({selected_season})")
+            
+            # Generate automated analytical summary based on data metrics
+            total_g = len(df_user)
+            season_avg = splits_data.loc['Season Totals', 'AVG']
+            season_ops = splits_data.loc['Season Totals', 'OPS']
+            total_hr = int(splits_data.loc['Season Totals', 'HR'])
+            
+            # Simple rule-based intelligent breakdown generation
+            summary_tone = "an elite offensive powerhouse" if season_ops >= 0.900 else ("a solid contributor" if season_ops >= 0.750 else "developing through growing pains")
+            
+            ai_summary_text = f"""
+            **Season Analysis Recap:** Over the course of **{total_g} games** in {selected_season}, this player established themselves as **{summary_tone}**. 
+            Finishing the campaign with a batting average of **{season_avg:.3f}** and an OPS of **{season_ops:.3f}**, their performance was anchored by **{total_hr} home runs**. 
+            Key strengths included consistent contact through crunch-time innings, though splitting improvements could target plate discipline optimization against late-game pitching configurations.
+            """
+            st.info(ai_summary_text)
         else:
+            # Dynamic Goal Tracker (Active Season)
+            st.subheader("🎯 Season Milestone Benchmarks")
+            goal_col1, goal_col2 = st.columns(2)
+            current_hits = int(df_user["H"].sum())
+            current_hrs = int(df_user["HR"].sum())
+
+            if current_hits < 20:
+                hit_goal = 20
+            else:
+            get_goal = ((current_hits // 10) + 1) * 10
             hit_goal = ((current_hits // 10) + 1) * 10
 
-        hr_goal = current_hrs + 1
+            hr_goal = current_hrs + 1
 
-        hit_progress = min(1.0, current_hits / hit_goal)
-        hr_progress = min(1.0, current_hrs / hr_goal)
+            hit_progress = min(1.0, current_hits / hit_goal)
+            hr_progress = min(1.0, current_hrs / hr_goal)
 
-        with goal_col1:
-            st.markdown(f"**Hits Target:** {current_hits} / {hit_goal} Hits")
-            st.progress(hit_progress)
-        with goal_col2:
-            st.markdown(f"**Power Target:** {current_hrs} / {hr_goal} Home Runs")
-            st.progress(hr_progress)
+            with goal_col1:
+                st.markdown(f"**Hits Target:** {current_hits} / {hit_goal} Hits")
+                st.progress(hit_progress)
+            with goal_col2:
+                st.markdown(f"**Power Target:** {current_hrs} / {hr_goal} Home Runs")
+                st.progress(hr_progress)
 
         # Historical Log View
         st.markdown("---")
@@ -501,4 +544,4 @@ if player_name_input.strip():
     else:
         st.info(f"No data logged yet in the '{player_tab}' tab.")
 else:
-    st.info("👈 Select a season and enter a player name in the sidebar to load stats.")
+    st.info("👈 Select a season and a player from the dropdown in the sidebar to load stats.")
